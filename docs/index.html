@@ -709,7 +709,7 @@
       'rel.title': '最新版本',
       'rel.all': '查看全部版本',
       'rel.published': '发布于 ',
-      'rel.fallback': '<h4>v1.10.11 亮点</h4><ul><li><strong>适配 DSH 0.2.2-rc.1 设置菜单</strong>：「核心 / 桌面版」改用核心新增的 settings.section.icon 原生图标槽，去掉因菜单 DOM 变化而重复显示的设置齿轮；旧版 DSH 继续保留原有图标回退。</li></ul>',
+      'rel.fallback': '<h4>v1.11.0 亮点</h4><ul><li><strong>终端里也能用 dsh 了</strong>：桌面端把 dsh 命令发布到你的用户 PATH（默认开启，可在「设置 → 桌面版」关闭）——与桌面端同一份核心、同一个 Node，核心更新后自动跟随；只发布 dsh 这一个名字，内置 Node / pnpm 不进 PATH。</li><li><strong>卸载即清理（Windows 安装版）</strong>：卸载时自动移除 PATH 条目、启动器与备份文件；覆盖升级不会动它。</li></ul>',
       'how.eyebrow': 'HOW IT WORKS',
       'how.title': '工作原理',
       'how.sub': '启动一次，你拥有的是一套会自动保持最新的完整 DSH。',
@@ -802,7 +802,7 @@
       'rel.title': 'Latest release',
       'rel.all': 'All releases',
       'rel.published': 'Released ',
-      'rel.fallback': '<h4>v1.10.11 highlights</h4><ul><li><strong>Adapted to the DSH 0.2.2-rc.1 settings menu</strong>: the Core and Desktop sections now use the native settings.section.icon slot added by DSH, removing the duplicate settings gear exposed by the navigation DOM change; older DSH versions keep the existing icon fallback.</li></ul>',
+      'rel.fallback': '<h4>v1.11.0 highlights</h4><ul><li><strong>dsh is now on your PATH</strong>: the desktop app publishes the dsh command to your user PATH (on by default; turn it off in Settings → Desktop) — the same core and the same Node the app runs, following core updates automatically; only dsh is published, the bundled Node / pnpm never enter your PATH.</li><li><strong>Uninstall cleans up (Windows installer)</strong>: uninstalling removes the PATH entry, the launcher and the backup files; an upgrade install leaves them alone.</li></ul>',
       'how.eyebrow': 'HOW IT WORKS',
       'how.title': 'How it works',
       'how.sub': 'Launch once, and you get a complete DSH that keeps itself up to date.',
@@ -848,7 +848,7 @@
 
   /* ---- 最新版本（GitHub Releases API，失败时保留静态兜底） ---- */
   var REPO = 'MoonlitDropOfBlood/DSH-Desktop';
-  var latestVer = 'v1.10.11';
+  var latestVer = 'v1.11.0';
   var lastRelease = null;
 
   function escHtml(s) {

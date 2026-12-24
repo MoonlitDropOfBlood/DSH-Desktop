@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-24
+
 ### 新增
 
 - **把 `dsh` 命令加入用户 PATH（默认开启，可在「设置 → 桌面版」关闭）**：此前桌面端自己托管 DSH 核心（`<userData>/dsh` 的私有 npm 树）并用内置 Node 直跑，终端里根本没有 `dsh` 可用，而核心自己的 CLI（`dsh plugin --profile <name> …`）是官方推荐的操作入口。现在壳发布**一个 shim**（`<userData>/bin` 下的 `dsh`，Windows 另有 `dsh.cmd`），并把那个目录前置进用户 PATH——shim 与桌面端**同一份核心、同一个 Node**，核心更新后自动指向新版本。
