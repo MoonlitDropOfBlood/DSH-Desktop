@@ -106,7 +106,7 @@ jobs:
 
   build-mac:
     name: macOS ${{ matrix.arch }}
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -134,8 +134,14 @@ jobs:
         env:
           DSH_DESKTOP_NODE_ARCH: ${{ matrix.arch }}
       - name: Build dmg (${{ matrix.arch }})
-        # GitHub 的 macos-14 runner 是 Apple Silicon；electron-builder 可在其上
+        # GitHub 的 macos-15 runner 是 Apple Silicon；electron-builder 可在其上
         # 交叉构建 x64 与 arm64 的 dmg（macos-13/Intel runner 已被 GitHub 弃用）。
+        # **勿改回 macos-14**：该镜像已于 2026-11-02 退役，job 排队 1 秒内就报
+        # "The configuration 'macos-14-arm64-us-default' is not supported" 并被取消，
+        # Publish GitHub Release 因 needs 不满足被跳过 → **Release 发不出去**
+        # （v1.11.0 首发就撞上了）。固定 macos-15（支持到 2027-11-29）而不是
+        # macos-latest（= macos-26），理由与 Linux job 固定 ubuntu-24.04 相同：
+        # 不让镜像漂移把发版打挂。
         #
         # 代码签名 + 公证（推荐，让 mac 用户双击即可打开、不再提示"已损坏/未验证"）：
         #   1. 需要一个付费的 Apple Developer 账号；
