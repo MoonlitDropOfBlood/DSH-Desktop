@@ -36,18 +36,26 @@
  */
 
 const { app, BrowserWindow, Menu, Tray, shell, ipcMain, nativeImage, powerSaveBlocker, powerMonitor, Notification, clipboard, screen, nativeTheme } = require("electron");
-const { spawn, execFileSync } = require("child_process");
+const { spawn, execFileSync, execFile } = require("child_process");
 const path = require("path");
 const http = require("http");
 const https = require("https");
 const fs = require("fs");
 const net = require("net");
 const crypto = require("crypto");
+const os = require("os");
+const { promisify } = require("util");
 const pluginRecoveryLib = require("./plugin-recovery.js");
 const { extractDshUrl } = require("./url-extract.js");
 const { compareCoreVersions, isAtLeastByTriple, isNewer } = require("./core-version.js");
 const { pickShellAsset, parseAssetDigest } = require("./shell-asset.js");
 const { parseSettingsText } = require("./settings-json.js");
+const cliPath = require("./cli-path.js");
+
+// Promisified child_process.execFile — the registry helper in cli-path.js
+// takes it as an injected dependency (never spawns anything itself), so
+// the unit tests can drive it with a fake.
+const cliExecFile = promisify(execFile);
 
 // stdout/stderr may be PIPES whose reader went away (dev shells, CI output
 // collectors, background-job harnesses): an async EPIPE then surfaces from
@@ -1002,7 +1010,500 @@ function childEnv() {
   // the boot-time signal so plugins don't need a one-shot handshake.
   const plan = currentPowerPlan();
   env.DSH_DESKTOP_POWER_PLAN = plan && plan.mode === "lowpower" ? "lowpower" : "normal";
+  // Publish the `dsh` CLI to the DSH core (and to every MCP server it
+  // spawns): the shell's shim directory goes FIRST so our `dsh` wins over
+  // any system-wide one. Only the `dsh` NAME is published — the bundled
+  // Node / pnpm are never injected into PATH (a user's `node` must stay
+  // the user's own; see AGENTS §1b).
+  if (readSettings().cliOnPath !== false) {
+    const shimDir = cliShimDir();
+    if (shimDir) {
+      // Windows spells the variable "Path" in process.env — find the
+      // existing key case-insensitively instead of adding a duplicate
+      // "PATH" entry (two PATH keys in one env block = undefined which
+      // one the child sees).
+      const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") || "PATH";
+      const current = env[key] || "";
+      const win = process.platform === "win32";
+      if (cliPath.pathEntryIndex(current, shimDir, { win, delimiter: path.delimiter }) !== 0) {
+        env[key] = current ? shimDir + path.delimiter + current : shimDir;
+      }
+    }
+  }
   return env;
+}
+
+// ---- `dsh` CLI on the user's PATH ------------------------------------------
+// The DSH core lives in a managed npm tree under <userData>/dsh, and that
+// tree is REPLACED on every core update (the update flow even parks it to
+// `dsh.prev` for a moment), so the core's own CLI is not reachable from a
+// terminal. The shell therefore publishes ONE shim — named `dsh` — into
+// <userData>/bin and prepends THAT directory to the user's PATH.
+//
+// HARD RULES (AGENTS §1 / §1b, and the "don't inject node/pnpm" red line):
+//   - the shim directory exposes exactly one name (`dsh`; Windows also gets
+//     `dsh.cmd`, because cmd.exe only runs PATHEXT entries). The bundled
+//     Node / pnpm are NEVER published — a user's `node` stays the user's own;
+//   - the shim always runs the core with `--expose-internals` BEFORE bin.js
+//     (core rc.7+ hard-requires that node flag or it dies after booting);
+//   - the shim never points at the parked `dsh.prev` tree: during an update
+//     it reports a friendly error instead;
+//   - the user's PATH is edited through the REGISTRY only, keeping the
+//     original REG_EXPAND_SZ type — never `setx`, never
+//     `[Environment]::SetEnvironmentVariable` (both mangle the value);
+//   - PATH entries are never quoted and never carry a trailing separator;
+//   - nothing here may block or fail the startup chain: every failure lands
+//     in the state object and the log, never in a native modal dialog.
+
+/** Conservative cap for the HKCU PATH value (the registry block is 32 KB,
+ *  but a PATH that long is already broken; refuse rather than truncate). */
+const CLI_PATH_MAX_LENGTH = 16384;
+
+/** Live CLI/PATH state — surfaced to the settings UI through pushUpdateState. */
+const cliPathState = {
+  applied: false,
+  error: null,
+  shadowed: null,
+  skipped: null
+};
+
+/**
+ * Where the `dsh` shim lives: <userData>/bin.
+ * Deliberately NOT inside the managed core tree: that tree is parked and
+ * reinstalled during updates, which would take the shim with it.
+ */
+function cliShimDir() {
+  try {
+    return path.join(app.getPath("userData"), "bin");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Write one shim file (temp file + rename: a crash must never leave a
+ * half-written launcher behind).
+ *
+ * A byte-identical file is left ALONE. cmd.exe keeps a running batch file
+ * open for as long as the command runs (a `dsh web` session holds `dsh.cmd`
+ * for hours), and a rename onto an open batch file can fail with EPERM /
+ * EBUSY on Windows. The shim's content only changes when the core or the
+ * runtime path changes, so skipping the no-op rewrite also removes pointless
+ * churn on every core spawn. A real rewrite is retried a few times for a
+ * short-lived holder (a terminal that just ran `dsh --version`).
+ */
+function writeShimFile(file, content, mode) {
+  try {
+    const st = fs.statSync(file);
+    if (st.isFile() && fs.readFileSync(file, "utf8") === content) {
+      if (typeof mode === "number" && (st.mode & 0o777) !== mode) {
+        try { fs.chmodSync(file, mode); } catch { /* mode is advisory on Windows */ }
+      }
+      return;
+    }
+  } catch { /* not there yet (or unreadable) — write it */ }
+  const tmp = `${file}.tmp-${process.pid}`;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+      fs.renameSync(tmp, file);
+      return;
+    } catch (err) {
+      lastErr = err;
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      if (attempt < 3) syncSleep(150 * attempt);
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * (Re)generate the shim(s) for the CURRENT core + runtime.
+ * Windows gets `dsh.cmd` (cmd.exe) AND a `dsh` shell script (Git Bash /
+ * MSYS users type `dsh` there); POSIX gets the `dsh` script only.
+ * Other files in the directory are left alone.
+ */
+function ensureCliShim() {
+  const dir = cliShimDir();
+  if (!dir) return { ok: false, dir: "", error: "no userData dir" };
+  const found = resolveDSHBin();
+  if (!found) return { ok: false, dir, error: "core not installed" };
+  const runtime = dshRuntime();
+  const posix = cliPath.renderPosixShim({
+    node: runtime.command,
+    bin: found.bin,
+    runAsNode: runtime.runAsNode
+  });
+  const cmd = cliPath.renderWinCmdShim({
+    node: runtime.command,
+    bin: found.bin,
+    runAsNode: runtime.runAsNode
+  });
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (process.platform === "win32") {
+      writeShimFile(path.join(dir, "dsh.cmd"), cmd, 0o644);
+      writeShimFile(path.join(dir, "dsh"), posix, 0o755);
+    } else {
+      writeShimFile(path.join(dir, "dsh"), posix, 0o755);
+    }
+    return { ok: true, dir, error: null };
+  } catch (err) {
+    return { ok: false, dir, error: err && err.message ? err.message : String(err) };
+  }
+}
+
+/** Delete the shim files (and the directory when it becomes empty). */
+function removeShimFiles(dir) {
+  if (!dir) return;
+  for (const name of ["dsh", "dsh.cmd"]) {
+    try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
+  }
+  try {
+    if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+  } catch { /* ignore */ }
+}
+
+/**
+ * Gate for the PATH / rc side effects.
+ *   - DSH_DESKTOP_CLI_PATH=0 disables the feature (the shim is still written
+ *     — it lives in this run's own userData and is harmless without a PATH
+ *     entry);
+ *   - an isolated userData (e2e / debugging) must never touch the REAL
+ *     user's PATH (shim still written);
+ *   - a development run (`npm start`) must touch NOTHING AT ALL: it shares
+ *     <userData> with the packaged app, so even the shim in there is the
+ *     installed app's — see applyCliPath().
+ * DSH_DESKTOP_CLI_PATH=1 forces the PATH write on (the dedicated PATH e2e,
+ * which runs in dev mode with an isolated userData).
+ */
+function cliPathGate() {
+  if (process.env.DSH_DESKTOP_CLI_PATH === "0") return { allowed: false, reason: "env-off" };
+  if (process.env.DSH_DESKTOP_USER_DATA && process.env.DSH_DESKTOP_E2E_CLI_PATH !== "1") {
+    return { allowed: false, reason: "isolated" };
+  }
+  if (!app.isPackaged && process.env.DSH_DESKTOP_CLI_PATH !== "1") {
+    return { allowed: false, reason: "dev" };
+  }
+  return { allowed: true, reason: null };
+}
+
+/** Serialized CLI/PATH sync — one chain, so a spawn-triggered sync and a
+ *  settings-triggered sync can never interleave their registry writes. */
+let _cliPathChain = Promise.resolve();
+
+/**
+ * Bring the user's PATH (and the shim) in line with the `cliOnPath`
+ * setting. Fire-and-forget from the spawn path; NEVER throws — every
+ * failure becomes state + a log line.
+ */
+function syncCliPath(reason) {
+  _cliPathChain = _cliPathChain
+    .then(() => runCliPathSync(reason))
+    .catch((err) => {
+      log(`cli-path: unexpected failure (${reason}): ${err && err.message ? err.message : err}`);
+      cliPathState.error = "internal error";
+      cliPathState.skipped = null;
+    });
+  return _cliPathChain;
+}
+
+/** The actual work behind syncCliPath(). */
+async function runCliPathSync(reason) {
+  const settings = readSettings();
+  const dir = cliShimDir();
+  log(`cli-path: sync (${reason}) cliOnPath=${settings.cliOnPath !== false}`);
+  if (settings.cliOnPath === false) {
+    await removeCliPath(dir);
+  } else {
+    await applyCliPath(dir);
+  }
+  pushUpdateState();
+}
+
+/** Publish the CLI: shim first, then (if allowed) the PATH entry. */
+async function applyCliPath(dir) {
+  cliPathState.error = null;
+  cliPathState.skipped = null;
+  cliPathState.applied = false;
+  const gate = cliPathGate();
+  if (!gate.allowed && gate.reason === "dev") {
+    // A development run (`npm start`) SHARES <userData> with the packaged
+    // app — Electron derives both from productName (measured: `electron .`
+    // resolves userData to %APPDATA%\DeepSeek Harness Desktop) — so the shim
+    // in there belongs to the INSTALLED app, and the PATH entry this run is
+    // not allowed to touch points at it. Rewriting the shim with dev paths
+    // (build/node, this checkout) would silently repoint the user's `dsh`
+    // at a checkout that may be gone tomorrow. Touch nothing at all.
+    cliPathState.skipped = gate.reason;
+    log("cli-path: skipped (dev) — the published shim is left untouched");
+    return;
+  }
+  const shim = ensureCliShim();
+  if (!shim.ok) {
+    // No core → no shim → nothing to publish. Never write a PATH entry
+    // pointing at a directory without a working launcher.
+    cliPathState.error = shim.error || "shim failed";
+    log(`cli-path: shim failed: ${cliPathState.error}`);
+    return;
+  }
+  if (!gate.allowed) {
+    cliPathState.skipped = gate.reason;
+    log(`cli-path: skipped (${gate.reason}) — shim written to ${dir}`);
+    return;
+  }
+  if (process.platform === "win32") {
+    await applyCliPathWin(dir);
+  } else {
+    await applyCliPathPosix(dir);
+  }
+  // Windows only: is a system-wide `dsh` shadowing ours? (The system PATH
+  // is consulted before the user PATH, so such an entry always wins. We
+  // report it — we never touch the system PATH.)
+  cliPathState.shadowed = process.platform === "win32" ? await detectCliPathShadow() : null;
+}
+
+/** Windows: prepend the shim dir to HKCU\Environment\Path. */
+async function applyCliPathWin(dir) {
+  const current = await cliPath.readUserPathWin({ execFile: cliExecFile });
+  if (current && current.error) {
+    // A FAILED read must never be mistaken for "the user has no PATH": the
+    // first implementation returned null for both and would have replaced
+    // the whole PATH with just the shim dir (and "backed up" the empty
+    // string). Refuse to write anything instead.
+    cliPathState.error = `user PATH unreadable: ${current.error}`;
+    cliPathState.applied = false;
+    log(`cli-path: refusing to write the user PATH (${current.error})`);
+    return;
+  }
+  // Keep the ORIGINAL registry type (REG_EXPAND_SZ must never be
+  // downgraded to REG_SZ — the %VAR% entries would stop expanding).
+  const type = current ? current.type : "REG_EXPAND_SZ";
+  const value = current ? current.value : "";
+  const pre = cliPath.prependPathEntry(value, dir, {
+    win: true,
+    delimiter: ";",
+    maxLength: CLI_PATH_MAX_LENGTH
+  });
+  if (pre.error) {
+    cliPathState.error = pre.error === "too-long" ? "user PATH is too long" : pre.error;
+    cliPathState.applied = false;
+    log(`cli-path: refusing to write the user PATH (${pre.error})`);
+    return;
+  }
+  if (pre.changed) {
+    // Back up the original (type + UNEXPANDED value) before the first write.
+    const backupFile = path.join(app.getPath("userData"), "cli-path-backup.json");
+    try {
+      if (!fs.existsSync(backupFile)) {
+        fs.writeFileSync(
+          backupFile,
+          JSON.stringify({ type, value, savedAt: new Date().toISOString(), dir }, null, 2),
+          "utf8"
+        );
+      }
+    } catch (err) {
+      log(`cli-path: backup failed: ${err && err.message ? err.message : err}`);
+    }
+    const write = await cliPath.writeUserPathWin({ execFile: cliExecFile }, type, pre.value);
+    if (!write.ok) {
+      cliPathState.error = `registry write failed: ${write.error}`;
+      cliPathState.applied = false;
+      log(`cli-path: registry write failed: ${write.error}`);
+      return;
+    }
+    log(`cli-path: user PATH updated (${type})`);
+    // Let terminals opened from now on see the new PATH. A failure here is
+    // cosmetic (the value IS in the registry) — log it, never fail.
+    const bc = await cliPath.broadcastEnvChangeWin({ execFile: cliExecFile });
+    if (!bc.ok) log(`cli-path: env broadcast failed (${bc.error})`);
+  } else {
+    log("cli-path: user PATH already starts with the shim dir");
+  }
+  cliPathState.applied = cliPath.pathEntryIndex(pre.value, dir, { win: true, delimiter: ";" }) === 0;
+}
+
+/** POSIX: mark the user's shell rc files (and add the ~/.local/bin symlink). */
+async function applyCliPathPosix(dir) {
+  const home = os.homedir();
+  const userData = app.getPath("userData");
+  const statePath = path.join(userData, "cli-path-state.json");
+  const backupDir = path.join(userData, "cli-path-backup");
+  const rc = await cliPath.applyRcFiles({
+    fs,
+    platform: process.platform,
+    home,
+    dir,
+    backupDir,
+    statePath
+  });
+  for (const e of rc.errors) log(`cli-path: rc error on ${e.file}: ${e.error}`);
+  if (rc.changed.length) {
+    log(`cli-path: rc updated (${rc.changed.map((c) => path.basename(c.file)).join(", ")})`);
+  }
+  const link = await cliPath.ensureFallbackSymlink({
+    fs,
+    platform: process.platform,
+    home,
+    shimPath: path.join(dir, "dsh")
+  });
+  if (!link.ok) log(`cli-path: fallback symlink failed: ${link.error}`);
+  cliPathState.applied = posixCliApplied(dir, home);
+}
+
+/**
+ * Did the POSIX publication actually take effect?
+ * True when at least one rc file carries the marker block; when NO rc file
+ * exists at all the ~/.local/bin symlink is the only channel we have.
+ */
+function posixCliApplied(dir, home) {
+  const targets = cliPath.rcTargets(process.platform, home);
+  let existing = 0;
+  let withBlock = 0;
+  for (const target of targets) {
+    let text;
+    try {
+      if (!fs.existsSync(target.file)) continue;
+      existing += 1;
+      text = fs.readFileSync(target.file, "utf8");
+    } catch {
+      continue;
+    }
+    if (text.includes(cliPath.RC_BEGIN) && text.includes(cliPath.RC_END)) withBlock += 1;
+  }
+  if (withBlock > 0) return true;
+  if (existing > 0) return false;
+  const fb = cliPath.fallbackBinDir(process.platform, home);
+  if (!fb) return false;
+  try {
+    return fs.existsSync(path.join(fb, "dsh"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Windows only: a `dsh` that sits EARLIER in the process PATH (a system-wide
+ * install) would shadow our shim — the system-level PATH is consulted
+ * before the user-level one, so such an entry always wins. We do NOT touch
+ * it (the system PATH is not ours); we only report it.
+ */
+async function detectCliPathShadow() {
+  try {
+    const out = await cliExecFile(
+      "reg.exe",
+      ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "/v", "Path"],
+      { encoding: "utf8", windowsHide: true }
+    );
+    const text = out && typeof out === "object" && typeof out.stdout === "string" ? out.stdout : String(out || "");
+    const parsed = cliPath.parseRegQueryPath(text);
+    if (!parsed) return null;
+    for (const entry of cliPath.parsePathEntries(parsed.value, ";")) {
+      for (const name of ["dsh.exe", "dsh.cmd", "dsh.bat", "dsh"]) {
+        try {
+          if (fs.existsSync(path.join(entry, name))) return entry;
+        } catch { /* ignore */ }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Un-publish the CLI: remove the PATH entry / rc blocks / symlink / shim. */
+async function removeCliPath(dir) {
+  cliPathState.error = null;
+  cliPathState.skipped = null;
+  const gate = cliPathGate();
+  if (!gate.allowed) {
+    // The gate protects the REAL user's environment — and that protection
+    // must hold for REMOVAL too: an isolated e2e run (or `npm start`) whose
+    // settings say cliOnPath=false would otherwise strip the entry the
+    // packaged app added, or rewrite the user's real rc files. The shim is
+    // NOT "this run's" either: a dev run shares <userData> with the packaged
+    // app, so deleting the shim while the PATH entry stays would leave a
+    // dangling entry. Touch NOTHING.
+    cliPathState.skipped = gate.reason;
+    cliPathState.applied = false;
+    log(`cli-path: removal skipped (${gate.reason}) — nothing was changed`);
+    return;
+  }
+  const home = os.homedir();
+  const userData = app.getPath("userData");
+  const statePath = path.join(userData, "cli-path-state.json");
+  // Only a fully successful removal may drop the backup/state files: they
+  // are the ONLY record of what the user's PATH / rc files looked like
+  // before we touched them.
+  let clean = true;
+  if (process.platform === "win32") {
+    const current = await cliPath.readUserPathWin({ execFile: cliExecFile });
+    if (current && current.error) {
+      // Cannot read → cannot remove. Leave the entry, the shim and the
+      // backup exactly as they are so the user can retry.
+      cliPathState.error = `user PATH unreadable: ${current.error}`;
+      log(`cli-path: cannot remove the user PATH entry (${current.error}) — nothing was changed`);
+      return;
+    }
+    if (current) {
+      const removed = cliPath.removePathEntry(current.value, dir, { win: true, delimiter: ";" });
+      if (removed.changed) {
+        // Write back with the ORIGINAL registry type.
+        const write = await cliPath.writeUserPathWin({ execFile: cliExecFile }, current.type, removed.value);
+        if (write.ok) {
+          log("cli-path: user PATH entry removed");
+          const bc = await cliPath.broadcastEnvChangeWin({ execFile: cliExecFile });
+          if (!bc.ok) log(`cli-path: env broadcast failed (${bc.error})`);
+          cliPathState.applied = false;
+        } else {
+          cliPathState.error = `registry write failed: ${write.error}`;
+          cliPathState.applied = true;
+          clean = false;
+          log(`cli-path: registry write failed: ${write.error}`);
+        }
+      } else {
+        cliPathState.applied = false;
+      }
+    } else {
+      cliPathState.applied = false;
+    }
+  } else {
+    const rc = await cliPath.removeRcFiles({ fs, platform: process.platform, home, dir, statePath });
+    for (const e of rc.errors) log(`cli-path: rc error on ${e.file}: ${e.error}`);
+    if (rc.changed.length) log(`cli-path: rc cleaned (${rc.changed.length} file(s))`);
+    if (rc.errors.length) {
+      cliPathState.error = "rc cleanup failed";
+      clean = false;
+    }
+    const link = await cliPath.removeFallbackSymlink({
+      fs,
+      platform: process.platform,
+      home,
+      shimPath: path.join(dir, "dsh")
+    });
+    if (!link.ok) {
+      log(`cli-path: fallback symlink removal failed: ${link.error}`);
+      cliPathState.error = cliPathState.error || "symlink cleanup failed";
+      clean = false;
+    }
+    cliPathState.applied = posixCliApplied(dir, home);
+  }
+  cliPathState.shadowed = null;
+  // The shim, the backup and the state file only go away once the PATH / rc
+ // side has ACTUALLY been rolled back. Deleting the shim while the PATH
+  // entry (or an rc block) still points at it would leave a dangling entry —
+  // the same trap the gate guards against above — and the backup is the only
+  // record of what the user's environment looked like before we touched it.
+  if (clean) {
+    removeShimFiles(dir);
+    for (const name of ["cli-path-backup.json", "cli-path-state.json"]) {
+      try { fs.unlinkSync(path.join(userData, name)); } catch { /* ignore */ }
+    }
+    try { fs.rmSync(path.join(userData, "cli-path-backup"), { recursive: true, force: true }); } catch { /* ignore */ }
+  } else {
+    log("cli-path: removal incomplete — shim, backup and state kept for recovery");
+  }
 }
 
 /** Managed DSH install location (outside the packaged app): <userData>/dsh. */
@@ -1868,6 +2369,11 @@ function doSpawn(found) {
   });
   dshProc = child;
   lastSpawnAt = Date.now();
+  // Keep the `dsh` CLI publication in sync with the core that just started:
+  // the shim must point at the CURRENT core (a core update replaces the
+  // managed tree), and the PATH entry must exist before the user opens a
+  // terminal. Fire-and-forget — this must never delay the boot chain.
+  try { syncCliPath("spawn"); } catch { /* never block the spawn chain */ }
   // Remember where THIS generation's output begins in logTail: the plugin
   // recovery parser must only see this boot's lines — a previous failed
   // attempt's "failed to apply loader entry …" text still sitting in the tail
@@ -2449,6 +2955,9 @@ function readSettings() {
     inheritTerminalProfile: json.inheritTerminalProfile !== false, // default ON
     allowFloatWindows: json.allowFloatWindows !== false, // default ON
     bundleMarket: json.bundleMarket !== false, // default ON
+    // Publish the `dsh` CLI on the user's PATH — default ON (the shell
+    // owns the core install, so the CLI is unreachable without it).
+    cliOnPath: json.cliOnPath !== false,
     coreChannel: CORE_CHANNELS.indexOf(json.coreChannel) >= 0 ? json.coreChannel : "latest",
     powerSaveMode: powerMode,
     port: /^\d+$/.test(String(json.port)) ? Number(json.port) : undefined
@@ -3534,6 +4043,15 @@ function pushUpdateState() {
     inheritTerminalProfile: settings.inheritTerminalProfile,
     allowFloatWindows: settings.allowFloatWindows,
     bundleMarket: settings.bundleMarket,
+    // `dsh` CLI on PATH: the switch, where the shim lives, whether the
+    // publication actually took effect, the last error (English, short)
+    // and whether a system-wide `dsh` shadows ours.
+    cliOnPath: settings.cliOnPath,
+    cliShimDir: cliShimDir(),
+    cliPathApplied: cliPathState.applied,
+    cliPathError: cliPathState.error,
+    cliPathShadowed: cliPathState.shadowed,
+    cliPathSkipped: cliPathState.skipped,
     coreChannel: settings.coreChannel,
     powerSaveMode: settings.powerSaveMode,
     // Effective power plan (after applying the user mode against the current
@@ -4656,6 +5174,14 @@ ipcMain.handle("dsh:setInheritTerminalProfile", (_e, value) => {
   writeSettings({ inheritTerminalProfile: value !== false });
   _terminalEnv = null; // re-evaluate on the next DSH spawn/restart
   return pushUpdateState();
+});
+ipcMain.handle("dsh:setCliOnPath", async (_e, value) => {
+  // Publish / un-publish the `dsh` CLI on the user's PATH. The write is
+  // awaited so the settings UI sees the resulting state (applied / error /
+  // skipped) in the same reply.
+  const write = writeSettings({ cliOnPath: value !== false });
+  await syncCliPath("setting");
+  return withWriteError(pushUpdateState(), write);
 });
 ipcMain.handle("dsh:setBundleMarket", (_e, value) => {
   // Takes effect on the next DSH (re)start — the --patch overlay (and the

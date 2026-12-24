@@ -6,6 +6,29 @@
 > 发布流程：改动记录在 `## [Unreleased]`；打 `v*` 标签发布时，把对应内容移到新的 `## [x.y.z] - <日期>` 小节。
 > GitHub Actions 发布 Release 时会自动取 `## [<版本号>]` 这一节作为 Release 说明。
 
+## [Unreleased]
+
+### 新增
+
+- **把 `dsh` 命令加入用户 PATH（默认开启，可在「设置 → 桌面版」关闭）**：此前桌面端自己托管 DSH 核心（`<userData>/dsh` 的私有 npm 树）并用内置 Node 直跑，终端里根本没有 `dsh` 可用，而核心自己的 CLI（`dsh plugin --profile <name> …`）是官方推荐的操作入口。现在壳发布**一个 shim**（`<userData>/bin` 下的 `dsh`，Windows 另有 `dsh.cmd`），并把那个目录前置进用户 PATH——shim 与桌面端**同一份核心、同一个 Node**，核心更新后自动指向新版本。
+  - **三端做法**：Windows 改用户级 `HKCU\Environment\Path`（读写都走 `reg.exe`，原样保留 REG_EXPAND_SZ 类型、不展开 `%VAR%`、不改系统级 PATH，写完广播 `WM_SETTINGCHANGE`）；macOS 往 `~/.zshrc`（不存在则新建）与已存在的 `~/.bash_profile` / `~/.bashrc` 追加幂等标记块；Linux 往**已存在的** `~/.profile` / `~/.bashrc` / `~/.zshrc` 追加标记块，并在 `~/.local/bin` 建符号链接兜底。
+  - **只发布 `dsh` 这一个名字**：内置 Node / pnpm 绝不进 PATH（用户的 `node` 仍是用户自己的）。
+  - **开关默认开**（`update-settings.json` 的 `cliOnPath`，`!== false`）；关闭即完整回滚（移除 PATH 条目 / 剥离标记块 / 删符号链接 / 删 shim），并且**只有全部成功**才删 shim 与备份文件，任一步失败就全部保留供恢复。
+  - **验证状态**：Windows 真机已验证（`npm run test:e2e:cli-path`，覆盖 **写入 / 关闭回滚 / 幂等 / 三档门禁** 四条链路）；Linux 只在 WSL 里用临时 HOME 验证过；**macOS 分支未在真机验证**，只有单元测试覆盖。
+  - **卸载清理（仅 Windows NSIS 安装版）**：卸载桌面端时，NSIS 卸载钩子（`build/installer.nsh` 的 `customUnInstall` + 自包含的 `build/dsh-cli-path-uninstall.ps1`）会自动清掉用户 PATH 里的 shim 条目、`<userData>/bin` 下的启动器，以及备份 / state 文件。
+    - **升级一律跳过**：覆盖安装时 electron-builder 会用带 `--updated` 的旧卸载器，钩子此时只打印一行、什么都不动——不会把用户的 `dsh` 撤掉。
+    - **读不到就不改**：PATH 读失败、注册表类型异常、或写回后回读不一致时，脚本什么都不改并退出（宁可留下残留，也不损坏用户的 PATH）。只有能证明 PATH 条目已消失，才会去删 shim 与备份 / state。
+    - **portable / macOS / Linux 没有卸载器**，那三处的残留仍需手动清理（关掉设置里的开关，或按文档手工删除）。
+    - **不删用户数据**：`<userData>\dsh`（托管核心）等仍由卸载器的 `--delete-app-data` 决定。
+    - **验证状态**：Windows 真机 `npm run test:e2e:uninstall-cli-path` 63 条断言全过——用同一份 `build/installer.nsh` 编出的最小安装器**真装真卸**（写入 / 幂等 / 升级跳过 / 应用数据已删），再直接调脚本验全部拒绝分支；真实 `dist:win` 在 `-WX` 下两遍 makensis 编译通过，卸载器内嵌脚本与仓库文件 SHA-256 一致。未在装有真实应用的机器上跑过真实安装包的卸载。
+  - **对 DSH 自身的影响**：核心子进程的 PATH 也会前置 shim 目录，DSH 里的 agent / MCP 子进程立即可用 `dsh`；核心保持 100% 原始，未打任何补丁。
+  - **实现过程中修掉的五个坑**：
+    - **开发模式（`npm start`）连 shim 都不写**：dev 与打包版**共用同一个 `<userData>`**（Electron 两者都由 `productName` 推出），用 dev 路径覆盖已安装应用发布的启动器，会把用户的 `dsh` 悄悄指到源码检出里的 `build/node`。
+    - **门禁拦下"移除"时什么都不动**：原先还会删掉 shim，于是 PATH 里留下一条指向空目录的**悬空条目**（PATH / rc / shim / 备份现在一律保持原样）。
+    - **读 Windows PATH 改为列整个 `HKCU\Environment` 键**：原来的 `reg query … /v Path` 对"值不存在"和"读取失败"都退出 1，分不清二者；一旦把读取失败当成"用户没有 PATH"，就会把用户的 PATH 整个替换成只剩 shim 目录。现在读取失败或类型异常一律**拒绝写入 / 拒绝移除**。
+    - **rc 里的未闭合标记块原样保留**：`RC_BEGIN` 之后没有 `RC_END` 的文件（误粘贴 / 写了一半）不再被整段清空，跳过并保留记录以便重试。
+    - **回滚只成功一半时不删 shim**：注册表写回失败或某个 rc 文件剥离失败时，PATH / rc 仍然指着 shim 目录——此时删掉 shim 会让 `dsh` 失效却还留着条目。现在 shim、备份、state 一律保留到下次重试。
+
 ## [1.10.11] - 2026-11-04
 
 ### 修复

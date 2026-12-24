@@ -44,6 +44,9 @@ contextBridge.exposeInMainWorld("dshDesktop", {
   setPreventSleep: (value) => ipcRenderer.invoke("dsh:setPreventSleep", value),
   setTaskNotify: (value) => ipcRenderer.invoke("dsh:setTaskNotify", value),
   setInheritTerminalProfile: (value) => ipcRenderer.invoke("dsh:setInheritTerminalProfile", value),
+  // Publish / un-publish the `dsh` CLI on the user's PATH (the shell owns
+  // the core install, so the CLI is only reachable through its shim).
+  setCliOnPath: (value) => ipcRenderer.invoke("dsh:setCliOnPath", value),
   setAllowFloatWindows: (value) => ipcRenderer.invoke("dsh:setAllowFloatWindows", value),
   setBundleMarket: (value) => ipcRenderer.invoke("dsh:setBundleMarket", value),
   // Power-plan mode (AGENTS §16): auto / lowpower / off. Invalid values fall

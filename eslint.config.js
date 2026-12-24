@@ -42,7 +42,7 @@ module.exports = [
   },
   {
     files: ["main.js", "plugin-recovery.js", "url-extract.js", "core-version.js",
-      "shell-asset.js", "settings-json.js", "scripts/**/*.js", "scripts/**/*.mjs",
+      "shell-asset.js", "settings-json.js", "cli-path.js", "scripts/**/*.js", "scripts/**/*.mjs",
       "dsh-desktop-plugin/index.js", "plugins/whaleharbor-promo/index.js"],
     languageOptions: { globals: nodeGlobals }
   },

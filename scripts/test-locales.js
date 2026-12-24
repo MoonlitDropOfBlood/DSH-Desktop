@@ -76,6 +76,35 @@ eq(t("desktop.shellDownloading.undef", "en-US"), "Downloading…", "desktop.shel
 eq(t("desktop.shellChecking", "zh-CN"), "检查中…", "desktop.shellChecking zh-CN");
 eq(t("desktop.shellChecking", "en-US"), "Checking…", "desktop.shellChecking en-US");
 
+// ---- CLI-on-PATH (把 dsh 命令加入 PATH) -----------------------------------
+// Every key of this feature is pinned literally in both locales: the
+// settings page renders them with placeholders ({dir} / {path} / {error}),
+// so a missing translation would surface as a raw "{dir}" in the UI.
+eq(t("desktop.cliOnPath", "zh-CN"), "把 dsh 命令加入 PATH", "desktop.cliOnPath zh-CN");
+eq(t("desktop.cliOnPath", "en-US"), "Add the dsh command to PATH", "desktop.cliOnPath en-US");
+eq(t("desktop.cliOnPath.hint", "zh-CN"), "把桌面端的 dsh 启动器放到 PATH 最前面，新开的终端里可以直接运行 dsh（与桌面端同一份核心、同一个 Node）。关闭后立即移除。", "desktop.cliOnPath.hint zh-CN");
+eq(t("desktop.cliOnPath.hint", "en-US"), "Puts the desktop's dsh launcher at the front of PATH so new terminals can run dsh (same core and Node as the desktop app). Turning it off removes it.", "desktop.cliOnPath.hint en-US");
+eq(t("desktop.cliOnPath.applied", "zh-CN"), "已生效：{dir}（新开终端即可使用 dsh）", "desktop.cliOnPath.applied zh-CN");
+eq(t("desktop.cliOnPath.applied", "en-US"), "Active: {dir} (open a new terminal to use dsh)", "desktop.cliOnPath.applied en-US");
+eq(t("desktop.cliOnPath.pending", "zh-CN"), "尚未写入 PATH", "desktop.cliOnPath.pending zh-CN");
+eq(t("desktop.cliOnPath.pending", "en-US"), "Not written to PATH yet", "desktop.cliOnPath.pending en-US");
+eq(t("desktop.cliOnPath.error", "zh-CN"), "写入 PATH 失败：{error}", "desktop.cliOnPath.error zh-CN");
+eq(t("desktop.cliOnPath.error", "en-US"), "Could not update PATH: {error}", "desktop.cliOnPath.error en-US");
+eq(t("desktop.cliOnPath.shadowed", "zh-CN"), "注意：{path} 在 PATH 中仍排在前面，会优先于桌面端", "desktop.cliOnPath.shadowed zh-CN");
+eq(t("desktop.cliOnPath.shadowed", "en-US"), "Note: {path} still comes first in PATH and wins over the desktop launcher", "desktop.cliOnPath.shadowed en-US");
+eq(t("desktop.cliOnPath.enabled", "zh-CN"), "已开启：dsh 命令已加入 PATH（新开终端生效）", "desktop.cliOnPath.enabled zh-CN");
+eq(t("desktop.cliOnPath.enabled", "en-US"), "Enabled: dsh was added to PATH (open a new terminal)", "desktop.cliOnPath.enabled en-US");
+eq(t("desktop.cliOnPath.disabled", "zh-CN"), "已关闭：已从 PATH 移除 dsh 命令", "desktop.cliOnPath.disabled zh-CN");
+eq(t("desktop.cliOnPath.disabled", "en-US"), "Disabled: dsh was removed from PATH", "desktop.cliOnPath.disabled en-US");
+// Placeholder interpolation for this feature (the settings page fills
+// {dir} / {path} / {error} from the main process' update state).
+eq(t("desktop.cliOnPath.applied", "zh-CN", null, { dir: "C:/shims" }), "已生效：C:/shims（新开终端即可使用 dsh）", "desktop.cliOnPath.applied zh-CN interpolates {dir}");
+eq(t("desktop.cliOnPath.applied", "en-US", null, { dir: "C:/shims" }), "Active: C:/shims (open a new terminal to use dsh)", "desktop.cliOnPath.applied en-US interpolates {dir}");
+eq(t("desktop.cliOnPath.shadowed", "zh-CN", null, { path: "C:/npm" }), "注意：C:/npm 在 PATH 中仍排在前面，会优先于桌面端", "desktop.cliOnPath.shadowed zh-CN interpolates {path}");
+eq(t("desktop.cliOnPath.shadowed", "en-US", null, { path: "C:/npm" }), "Note: C:/npm still comes first in PATH and wins over the desktop launcher", "desktop.cliOnPath.shadowed en-US interpolates {path}");
+eq(t("desktop.cliOnPath.error", "zh-CN", null, { error: "EPERM" }), "写入 PATH 失败：EPERM", "desktop.cliOnPath.error zh-CN interpolates {error}");
+eq(t("desktop.cliOnPath.error", "en-US", null, { error: "EPERM" }), "Could not update PATH: EPERM", "desktop.cliOnPath.error en-US interpolates {error}");
+
 // ---- t() fallback chain ---------------------------------------------------
 // 1) unknown key + explicit fallback string  → fallback
 eq(t("never.defined", "en-US", "FALLBACK"), "FALLBACK", "unknown key with explicit fallback");

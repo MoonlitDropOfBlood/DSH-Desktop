@@ -19,3 +19,7 @@ build/pnpm/
 
 # repro 台产物（截图 / 几何快照，临时生成，勿入库）
 scripts/.repro-*
+
+# e2e 产物（断言报告 / 设置页截图，临时生成，勿入库）
+scripts/.e2e-cli-path-*
+scripts/.e2e-uninstall-cli-path-*

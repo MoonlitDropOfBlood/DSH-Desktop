@@ -4,7 +4,7 @@
 
 | 主题文档 | 覆盖范围 |
 |---|---|
-| [install-and-update.md](docs/agents/install-and-update.md) | §1 安装/pnpm/引号坑、§1b 内置 Node 运行时、§1c 终端 Profile、§9 更新安全三重防线、§11 壳自更新 |
+| [install-and-update.md](docs/agents/install-and-update.md) | §1 安装/pnpm/引号坑、§1b 内置 Node 运行时、§1c 终端 Profile、§1d dsh CLI 加入用户 PATH、§9 更新安全三重防线、§11 壳自更新 |
 | [plugins-and-market.md](docs/agents/plugins-and-market.md) | §2 插件挂载、§2b 内置市场与重启/收养链全部坑、§2c whaleharbor-promo |
 | [rpc-bridge.md](docs/agents/rpc-bridge.md) | §3 三通道/任务通知/RPC 协议/安全/浮窗/导航防护 |
 | [desktop-ui.md](docs/agents/desktop-ui.md) | §4 窗口控制条、§5 托盘、§8 启动页 |
@@ -30,6 +30,7 @@ dsh-desktop/
 ├── settings-json.js        # 纯函数：设置 JSON 解析（BOM 剥离，勿内联回 main.js）
 ├── plugin-recovery.js      # 纯函数：插件故障日志 → 罪魁归因/自动卸载计划
 ├── url-extract.js          # 纯函数：核心启动日志 → 完整 URL（含 token，勿截断）
+├── cli-path.js             # 纯函数 + 可注入 I/O：`dsh` CLI 的 PATH 发布（注册表 / rc / 符号链接）
 ├── preload.js              # contextBridge：暴露 dshDesktop.* 给渲染进程（DSH 页面）
 ├── float-preload.js        # 浮窗专用迷你 preload（只暴露 __dshFloat）
 ├── splash.html             # 启动页（frameless 下自带标题条）
@@ -42,7 +43,8 @@ dsh-desktop/
 ├── docs/
 │   ├── index.html          # 宣传页（GitHub Pages，零 emoji 硬性要求）
 │   └── agents/             # AGENTS.md 的主题详解（索引见文件头表格）
-└── build/                  # whale.svg 源 + 图标产物；market-plugin/pnpm/node 为 gitignore 构建期下载
+└── build/                  # whale.svg 源 + 图标产物；market-plugin/pnpm/node 为 gitignore 构建期下载；
+                            #   installer.nsh + dsh-cli-path-uninstall.ps1 = NSIS 卸载钩子（§1d）
 ```
 
 ## 关键机制（红线清单）
@@ -76,6 +78,36 @@ PE 子系统分析、fetch-node 细节 → [docs/agents/install-and-update.md](d
 ### 1c. 继承终端 Profile（设置"继承终端 Profile"默认开）
 
 主进程 spawn DSH **之前**跑用户登录 shell 导出环境变量合并进 `childEnv()`（mac 从 Dock 启动是裸环境，MCP 起不来）。语义 = **用户环境优先、Profile 只补缺**，但 Profile 的 PATH **前置**；Windows 跳过。开关 `inheritTerminalProfile` 存 `update-settings.json`，切换后下次 DSH 重启生效。
+
+### 1d. 把 dsh CLI 加入用户 PATH（设置「把 dsh 命令加入 PATH」默认开）
+
+壳自己托管 DSH 核心（`<userData>/dsh` 的私有 npm 树）并用内置 Node 直跑，**终端里因此没有 `dsh` 可用**；而核心自己的 CLI（`dsh plugin --profile <name> …`）是官方推荐的操作入口。壳因此发布**一个 shim**（`<userData>/bin` 下的 `dsh`，Windows 另有 `dsh.cmd`），并把**那个目录**前置进用户 PATH。开关 `cliOnPath` 存 `update-settings.json`，**默认开**（`!== false`），设置页在「桌面版」分区。红线：
+
+- **只发布 `dsh` 这一个名字，内置 Node / pnpm 绝不进 PATH**——用户的 `node` 必须还是用户自己的（§1b 红线不变）；`<managed>/node_modules/.bin/dsh.cmd` 也不能直接用：它调 PATH 上的 node、同目录混着几十个别的 bin、核心更新时目录被 park 到 `dsh.prev`。
+- **shim 内容在生成时硬编码当前 `dshRuntime()` 的 node 与 `resolveDSHBin()` 的 bin，`--expose-internals` 必须排在 bin 之前**（核心 rc.7+ 硬要求，缺了启动后崩死）；node / bin 不存在时给 ASCII 友好报错并 exit 1；**每次核心 spawn 后重新生成**（首启 / 重启 / 核心更新 / 回滚都会刷新），但**内容逐字节相同就不重写**——`dsh.cmd` 正被 cmd 占用时 rename 会 EPERM；更新窗口期只报友好错误，**绝不指向 `dsh.prev`**。
+- **Windows 只改用户级 `HKCU\Environment\Path`，读 / 写都走 `reg.exe`（argv 逐个传，不经 cmd）**：**原样保留注册表类型**（REG_EXPAND_SZ 绝不能降级成 REG_SZ）且**不展开 `%VAR%`**；条目不加引号、不带尾分隔符；已在下标 0 则不动（在别处则挪到最前并去重）；超 16384 字符**拒绝写入**；写前落 `<userData>/cli-path-backup.json`（不存在才写）；写完用 PowerShell `-EncodedCommand` 广播 `WM_SETTINGCHANGE("Environment")`（广播失败只记日志）；**禁用 `setx`（1024 截断 / 丢类型）与 `[Environment]::SetEnvironmentVariable`（写入时展开 `%VAR%`）**；**绝不动系统级 PATH**——系统级里有 `dsh.*` 只能在设置页提示（`cliPathShadowed`）。
+- **读 Windows PATH 必须列整个 `HKCU\Environment` 键（不用 `/v Path`）**——`reg.exe query … /v Path` 对"值不存在"和"读取失败"**都退出 1**，分不清"用户没有 PATH"和"我们读不到"；旧实现把后者当成空 PATH，会把用户 PATH 整个替换成只剩 shim 目录（备份里记的还是空串）。现在读整键，**读取失败或类型异常一律拒绝写入 / 拒绝移除**（宁可不动，也不毁用户的 PATH）。
+- **macOS 只改 rc 文件**：幂等标记块（`# >>> dsh-desktop (dsh CLI) >>>` … `# <<< dsh-desktop (dsh CLI) <<<`）追加到 `~/.zshrc`（**不存在则新建**——全新 macOS 账户通常没有）与已存在的 `~/.bash_profile` / `~/.bashrc`；**不做 `/etc/paths.d`（要 root）、不做 `launchctl setenv`（只影响 GUI 进程且不持久）；fish 不支持**。
+- **Linux**：标记块只追加到**已存在的** `~/.profile` / `~/.bashrc` / `~/.zshrc`（绝不凭空造 rc 文件）；另外在 `~/.local/bin` 建指向 shim 的符号链接（覆盖不读 rc 的场景）——**别人的 `dsh` 绝不覆盖**（报 conflict），我们自己的悬空链接会重新指向。
+- **POSIX 写入必须原子**：首次改动前把原文件备份到 `<userData>/cli-path-backup/`（**只备一次**）；符号链接的 rc 写到**真实文件**；同目录临时文件 + rename 原子替换并保留 mode；单个文件失败不连累其它；`<userData>/cli-path-state.json` 记录我们创建的文件。
+- **只有完整的标记块才算我们的块**：`RC_BEGIN` 到文件末尾没有 `RC_END`（误粘贴 / 写了一半）时**原样保留并跳过该文件**——旧实现会把那行之后的用户内容全删。`removeRcFiles` 现在**只清掉已了结文件的 created 记录**，失败的文件保留以便重试。
+- **门禁三档，但 `dev` 档连 shim 都不写**：`DSH_DESKTOP_CLI_PATH=0` → env-off（**仍写 shim**，只是不碰 PATH / rc）；设了 `DSH_DESKTOP_USER_DATA` 且 `DSH_DESKTOP_E2E_CLI_PATH !== "1"` → isolated（**仍写 shim**）；`!app.isPackaged` 且 `DSH_DESKTOP_CLI_PATH !== "1"` → dev（**shim 也不写、什么都不碰**）。**dev 与打包版共用同一个 `<userData>`**（实测 `electron .` 的 userData = `%APPDATA%\DeepSeek Harness Desktop`），所以 dev 跑绝不能覆盖已安装应用发布的 shim——否则用户的 `dsh` 会被悄悄指到开发检出里的 `build/node`。**门禁拦下"移除"时同样什么都不动**：不改 PATH / rc、**不删 shim**、不删备份（删了 shim 会让 PATH 留下悬空条目）。**e2e / repro 脚本必须继续带 `DSH_DESKTOP_USER_DATA` 隔离**——开关默认开，不隔离就会去改真实用户环境；专门测 PATH 的 e2e 才显式设 `DSH_DESKTOP_E2E_CLI_PATH=1` + `DSH_DESKTOP_CLI_PATH=1`，并且**必须备份 / 还原**。
+- **对 DSH 自身的影响**：`childEnv()` 在 `cliOnPath` 为真时把 shim 目录**前置**进核心子进程的 PATH（Windows 先大小写不敏感找 `Path` 键，**不新建重复键**），所以 DSH 里的 agent / MCP 子进程立刻能用 `dsh`；**内置 node / pnpm 仍然不进 PATH**。
+- **不改核心**：核心保持 100% 原始（§1b），`dsh plugin` 仍依赖用户自己的 pnpm。
+- **关闭 = 完整回滚**：Windows 移除 PATH 条目（**按原注册表类型写回**）+ 广播；POSIX 剥离标记块（**我们创建且只剩空白则删文件**）+ 删符号链接；**只有全部成功**才删 shim 文件（目录空则删目录）与备份 / state 文件——任一步失败就**全部保留**（PATH 或 rc 还指着 shim 时删掉它会留下悬空条目；备份是用户环境原貌的唯一记录）。
+- **卸载钩子只存在于 Windows NSIS 安装版**（`npm run dist:win`）：`build/installer.nsh` 的 `customUnInstall` 在卸载 section **末尾**跑一个**自包含**的 PowerShell 脚本 `build/dsh-cli-path-uninstall.ps1`——那时 `$INSTDIR` 已被删、带 `--delete-app-data` 时 `%APPDATA%\<productName>` 也已被删，**脚本不能依赖安装目录里的任何东西**（别想从那里跑 node 或应用代码）。portable 目标、macOS、Linux **没有卸载器**，行为不变（rc 标记块 / `~/.local/bin/dsh` / `<userData>/bin` 卸载后仍在，要手动清理）。
+- **卸载脚本必须纯 ASCII**（它被嵌进卸载器，makensis 用 `-WX` 编译、警告即错误），且**不得出现 HKLM / LocalMachine / setx / SetEnvironmentVariable**；守卫 `scripts/test-uninstall-hook.js`（并入 `npm test`）。
+- **脚本 `param()` 里烤进去的默认值**（`-ShimRel` = `<productName>\bin`、`-AppProcess` = `<productName>`）必须与 `package.json` 的 `productName` 一致（它决定 `<userData>`）；**安装器从不传这三个参数**（`-ShimRel` / `-AppProcess` / `-HiveSubKey` 只给真机 e2e 把同一个脚本指向沙箱用）。
+- **升级必须跳过**（卸载器带 `--updated` 或 `${isUpdated}` 为真时，钩子只打印一行、什么都不改）——否则每次覆盖升级都会把用户的 `dsh` 撤掉，直到新版首次启动才恢复。
+- **"clean" 的定义 = PATH 条目可证明已消失**（读成功 + 写成功 + 回读逐字节一致）；**只有 clean 才删 shim / 备份 / state**（否则会留下悬空条目）。钩子**不删** `<userData>\dsh`（托管核心）等用户数据——那仍由卸载器的 `--delete-app-data` 决定。
+
+验证状态：Windows 真机已验证（`npm run test:e2e:cli-path`，覆盖 **写入 / 关闭回滚 / 幂等 / 三档门禁** 四条链路）；Linux 只在 WSL 里用临时 HOME 验证过；**macOS 分支未在真机验证**（纯函数层有零依赖单测 `scripts/test-cli-path.js` 覆盖）。
+
+**卸载钩子验证状态（2026-12-24）**：Windows 真机已验证——`npm run test:e2e:uninstall-cli-path`（63 条断言）：用 electron-builder 缓存里的 makensis 把**同一份 `build/installer.nsh`** 编成最小安装器，**真装真卸**跑 写入 / 幂等 / 升级跳过 / 应用数据已删 四条链路；再直接跑脚本验全部拒绝分支（类型异常 / 键读不到 / 应用还在跑 / 三个入口守卫）与 REG_SZ 类型保留；结束时断言真实 `HKCU\Environment\Path` 与系统级 PATH 逐字节未变。`npx electron-builder --win nsis`（`-WX`，两遍 makensis）编译通过，且构建出的**真实卸载器 exe 内嵌的脚本与 `build/dsh-cli-path-uninstall.ps1` SHA-256 一致**。**未做**：没有在本机跑真实安装包的卸载（那会覆盖已装应用）。
+
+**卸载清理（仅 Windows NSIS 安装版）**：卸载桌面端时，钩子会自动删掉用户 PATH 里的 shim 条目、`<userData>/bin` 下的启动器与备份 / state 文件；**升级（覆盖安装）一律跳过**，不会把用户的 `dsh` 撤掉。portable / macOS / Linux 没有卸载器，那三处的残留仍需手动清理。机制、执行顺序、红线与限制 → 主题文档 §1d。
+
+机制、三端差异、门禁、备份与还原、验证矩阵 → [docs/agents/install-and-update.md](docs/agents/install-and-update.md) §1d。
 
 ### 2. 客户端插件挂载（`prepareDesktopPlugin` + `--patch`）
 
@@ -209,7 +241,7 @@ npm install          # 装依赖（首次）
 npm test             # 全部零依赖单测（url-extract / plugin-recovery / core-version /
                      #   shell-asset / settings-json / locales / powerplan /
                      #   shortcut-collisions / corner-avoidance / placement-rightbar /
-                     #   settings-nav-icons / check-i18n-sync / 宣传页守卫）——CI 的 ci.yml 每次 push/PR 都跑
+                     #   settings-nav-icons / cli-path / check-i18n-sync / 宣传页守卫）——CI 的 ci.yml 每次 push/PR 都跑
 npm run icon         # 重新生成图标（改了鲸鱼配色/边距后）
 npm start            # 开发运行（frameless 窗口）
 npm run fetch:market # 下载内置插件市场到 build/market-plugin/（dist:* 会自动跑）
@@ -222,7 +254,7 @@ npm run dist:win     # NSIS 安装包（dist:mac / dist:linux / dist:portable �
 **测试分层（2026-09-16 起）**：
 
 - **CI 可跑**：`npm test` 全部零 npm 依赖，`.github/workflows/ci.yml` 在每次 push/PR 上跑它 + 对所有追踪 .js 的 `node --check` 语法清扫。**改正则/版本语义/设置解析相关代码，测试必须先过。**
-- **必须真机（非沙箱，绝不进 CI）**：`npm run test:e2e:recovery`（插件故障自愈全链路，需 GUI + taskkill）、`npm run test:e2e:i18n-power`（i18n locale + 电源计划全链路）、`npm run test:e2e:float`（浮窗，需对活壳实例 + `DSH_DESKTOP_NOTIFY_TOKEN`）、`npm run repro:restart-race`、`npm run repro:plugin-failure`。运行时路径默认自动探测（打包安装 / dev 的 `build/node`），可用 `DSH_DESKTOP_TEST_NODE`（node 可执行文件）与 `DSH_DESKTOP_TEST_MANAGED`（DSH 托管目录）覆盖。
+- **必须真机（非沙箱，绝不进 CI）**：`npm run test:e2e:recovery`（插件故障自愈全链路，需 GUI + taskkill）、`npm run test:e2e:i18n-power`（i18n locale + 电源计划全链路）、`npm run test:e2e:float`（浮窗，需对活壳实例 + `DSH_DESKTOP_NOTIFY_TOKEN`）、`npm run test:e2e:cli-path`（`dsh` CLI 的 PATH 发布，见 §1d；**必须备份 / 还原真实用户 PATH**）、`npm run test:e2e:uninstall-cli-path`（`dsh` CLI 的卸载清理，见 §1d；**会临时改真实用户 PATH，必须备份 / 还原**）、`npm run repro:restart-race`、`npm run repro:plugin-failure`。运行时路径默认自动探测（打包安装 / dev 的 `build/node`），可用 `DSH_DESKTOP_TEST_NODE`（node 可执行文件）与 `DSH_DESKTOP_TEST_MANAGED`（DSH 托管目录）覆盖。
 
 **开发运行注意**：
 
@@ -244,7 +276,7 @@ npm run dist:win     # NSIS 安装包（dist:mac / dist:linux / dist:portable �
 - **`CSC_IDENTITY_AUTO_DISCOVERY=false`** 跳过代码签名（无签名证书时需要）。注意该开关**不影响 `CSC_LINK`**——配了仍会签名。
 - **macOS 未签名导致"已损坏/无法验证"**：三层方案——① `scripts/mac-sign.js`（afterPack）ad-hoc 自签名兜底（"已损坏"→"无法验证开发者"，永不 fail build）；② 自制自签名证书（只在信任它的 Mac 上免提示）；③ 付费 Apple Developer：Developer ID + notarytool 公证（CI 的 CSC_LINK/APPLE_* secrets 已全部接好，配就配全套，只配一半会构建失败；`--deep` 路径仅 ad-hoc 兜底在用，真配证书后走 electron-builder 原生流程）。Windows 侧目前无代码签名（SmartScreen 警告）。
 - asar 内容验证：`node node_modules/@electron/asar/bin/asar.js list dist/win-unpacked/resources/app.asar`。
-- **`build.files` 是逐文件白名单**——main.js 新增本地 require 模块必须逐个登记（core-version.js / shell-asset.js / settings-json.js / plugin-recovery.js / url-extract.js 均已登记）；漏登记 = 开发版正常、打包版 `Cannot find module`。
+- **`build.files` 是逐文件白名单**——main.js 新增本地 require 模块必须逐个登记（core-version.js / shell-asset.js / settings-json.js / plugin-recovery.js / url-extract.js / cli-path.js 均已登记）；漏登记 = 开发版正常、打包版 `Cannot find module`。
 
 ## 宣传页（docs/index.html，GitHub Pages）约定
 
@@ -287,6 +319,8 @@ npm run pack             # 打包目录
 | `DSH_DESKTOP_INSTALLER` | 强制核心安装器：`npm` / `pnpm`（默认自动，见 §9c） |
 | `DSH_DESKTOP_SMOKE_SECONDS` | 更新冒烟启动判定秒数（默认 90s；生产绝不设置） |
 | `DSH_DESKTOP_E2E_RESTARTS` | e2e 回归钩子：每次打开 DSH 页后自动跑 N 次真实重启链（生产绝不设置） |
+| `DSH_DESKTOP_CLI_PATH` | **`dsh` CLI 发布开关（§1d）**：`1` = 强制开启写入（打包版 e2e 用；也会绕过 dev / isolated 两道门禁），`0` = **关闭 PATH / rc 写入**（shim 仍会生成；只有 dev 档连 shim 都不写） |
+| `DSH_DESKTOP_E2E_CLI_PATH` | **e2e 钩子（生产绝不设置）**：`1` = 即使在 `DSH_DESKTOP_USER_DATA` 隔离态下也允许写用户 PATH——只有专门测 PATH 的 e2e 才设，且必须备份 / 还原 |
 | `DSH_DESKTOP_TEST_NODE` | 真机 e2e/repro 脚本的 node 可执行文件覆盖（默认自动探测） |
 | `DSH_DESKTOP_TEST_MANAGED` | 真机 e2e/repro 脚本的 DSH 托管目录覆盖 |
 | `DSH_DESKTOP_WINCODESIGN_CACHE` | embed-exe-icon 的 winCodeSign 缓存根覆盖 |

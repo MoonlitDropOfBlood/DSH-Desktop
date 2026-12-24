@@ -1,4 +1,4 @@
-# 安装与更新机制详解（AGENTS.md §1 / §1b / §1c / §9 / §11 详版）
+# 安装与更新机制详解（AGENTS.md §1 / §1b / §1c / §1d / §9 / §11 详版）
 
 > 主索引与红线清单在 [AGENTS.md](../../AGENTS.md)；本文承接其完整细节，两处需同步维护。
 
@@ -46,6 +46,148 @@
 **问题**：从 Finder/Dock 启动的 mac app 没有用户 shell 的环境变量，DSH 继承的就是这个"裸"环境，DSH 拉起的 **MCP 服务**（npx/uvx/python 等子进程）找不到可执行文件，起不来。
 
 **机制（保证在 MCP 之前）**：桌面壳在主进程 **spawn DSH 之前**用 `execFileSync` 跑用户的登录+交互 shell（`<shell> -l -i -c env`，依次回退 `-l`、`-i`，8s 超时，`PS1=''` + 过滤 `KEY=VALUE` 行），把导出的环境变量解析出来，合并进 `childEnv()`。**合并语义 = 用户环境优先**：`childEnv()` 基底就是应用自身的 `process.env`（终端启动、`launchctl setenv`、LaunchAgent 注入的变量全都在，直接透传给 DSH/MCP）；Profile 只**补缺**（应用已有的 key 不被覆盖，避免 `.zshrc` 覆盖你在启动前 export 的值）；PATH 特殊处理——Profile 的 PATH **前置**（裸环境下 MCP 必须要用户 PATH）。DSH 是 MCP 的父进程 → MCP 一定在出生时就有终端环境。Windows 跳过（注册表环境已够用）。开关存 `update-settings.json` 的 `inheritTerminalProfile`（默认 true），桌面版设置页可关；`_terminalEnv` 缓存，切开关后置空、下次 DSH 重启生效（`restartDSH`/更新时）。
+
+## §1d. 把 dsh CLI 加入用户 PATH（默认开，AGENTS.md §1d 详版）
+
+**问题**：壳自己托管 DSH 核心（`<userData>/dsh` 的私有 npm 树）并用内置 Node 直跑，**终端里根本没有 `dsh` 这个命令**；而核心自己的 CLI（`dsh plugin --profile <name> …`）是官方文档推荐的操作入口。
+
+**为什么不能直接把托管目录的 bin 挂到 PATH**：① `<managed>/node_modules/.bin/dsh.cmd` 调的是 **PATH 上的 node**（可能是用户另一套版本，也可能根本没有）；② 那个目录里混着几十个别的 bin；③ 核心更新时整棵树被 park 到 `dsh.prev`（见 §9b），此时 PATH 指向它就会启动到一棵半旧的树。
+
+**做法：发布一个 shim**
+
+- shim 目录 = `<userData>/bin`，**刻意不放进托管核心树**（那棵树更新时会被 park / 重装）。
+- 目录里只有 `dsh`（Windows 另有 `dsh.cmd`——cmd.exe 只认 PATHEXT 条目；`dsh` 是给 Git Bash / MSYS 用的 POSIX 脚本）。**内置 Node / pnpm 绝不发布**：用户的 `node` 必须还是用户自己的（§1b 红线不变）。
+- 内容在**生成时硬编码**当前 `dshRuntime()` 的 node 与 `resolveDSHBin()` 的 bin；`--expose-internals` 固定排在 bin **之前**（§1b：核心 rc.7+ 硬要求，缺了核心启动后崩死）。
+- node / bin 不存在时给 **ASCII 友好报错并 exit 1**（更新窗口期尤其重要：只报友好错误，**绝不指向 `dsh.prev`**）。
+- **每次核心 spawn 之后重新生成**（首启 / 重启核心 / 核心更新 / 回滚都会刷新；**dev 档例外**——它连 shim 都不碰，见「门禁」）。
+- **内容逐字节相同就不重写**：cmd.exe 会把正在运行的批处理文件一直开着（一个 `dsh web` 能占住 `dsh.cmd` 数小时），此时 rename 覆盖会 EPERM / EBUSY。真正需要重写时最多重试 3 次（应对"刚跑完 `dsh --version`"的短暂占用）。
+- POSIX shim 用 `-e` / `-f` 而不是 `-x` 判断存在性（Windows 上执行位是模拟的，`-x` 不可靠）。
+
+**Windows：只改用户级 PATH，注册表原样写回**
+
+- 目标 = `HKCU\Environment` 的 `Path` 值。**只改用户级，绝不动系统级**（`HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`）。
+- **读 = `reg.exe query "HKCU\Environment"`（列整个键，不用 `/v Path`）**；写 = `reg.exe add "HKCU\Environment" /v Path /t <原类型> /d <值> /f`。**argv 逐个传，不经 cmd**（§1 的引号坑）。
+- **为什么不用 `/v Path`**：`reg.exe query … /v Path` 对"值不存在"和"读取失败"**都退出 1**，分不清"用户没有 PATH"和"我们读不到"。第一版实现把两者都当成"没有 PATH"，于是会把用户的 PATH **整个替换成只剩 shim 目录**（备份里记的还是空串）。现在读整键并区分三种结果：**有值（类型 + 未展开的值）/ 键在但没有 Path 值 / 读取失败或类型异常**。
+- **读取失败或类型异常时一律拒绝写入、也拒绝移除**（状态里报 `user PATH unreadable: …`）：宁可什么都不动，也绝不用一个空值覆盖用户的 PATH。
+- **类型原样保留**：REG_EXPAND_SZ 必须仍是 REG_EXPAND_SZ（降级成 REG_SZ 会把 `%USERPROFILE%\...` 冻成字面量）；**`%VAR%` 一律不展开**。因此**禁用 `setx`**（1024 字符截断 + 可能丢类型）与 **`[Environment]::SetEnvironmentVariable`**（写入时展开 `%VAR%`）。
+- 条目形态：不加引号、不带尾分隔符；**已在下标 0 则完全不动**（不为了无谓的差别去重写注册表）；在别处则删掉所有同名条目后前置到最前（PATH 里同一个目录出现两次是经典遮蔽 bug）。
+- 长度上限 **16384 字符**：超过就**拒绝写入**（状态里报 `user PATH is too long`），绝不截断——截断会把用户的 shell 弄坏。
+- 写之前把原值（类型 + **未展开**的值）落到 `<userData>/cli-path-backup.json`（**文件已存在就不覆盖**：要留的是"第一次改动前"的原始状态）。
+- 写完用 PowerShell `-EncodedCommand` 广播 `WM_SETTINGCHANGE("Environment")`（让**之后新开**的终端看到新 PATH）；广播失败只记日志——值已经进注册表了。
+- **已经开着的终端不会变**：任何机制都改不了它自己那份环境副本。
+- 系统级 PATH 里若有 `dsh.exe` / `dsh.cmd` / `dsh.bat` / `dsh`：**只提示，不动**（状态 `cliPathShadowed`，设置页显示"… 仍排在前面，会优先于桌面端"）。系统级 PATH 排在用户级前面，这样的条目永远赢。
+
+**macOS：只改 rc 文件**
+
+- 追加幂等标记块到 `~/.zshrc`（**不存在则新建**——全新 macOS 账户通常没有 .zshrc）、`~/.bash_profile`（存在才改）、`~/.bashrc`（存在才改）。标记块内容：
+
+```sh
+# >>> dsh-desktop (dsh CLI) >>>
+case ":$PATH:" in *:"<dir>":*) ;; *) PATH="<dir>:$PATH" ;; esac
+export PATH
+# <<< dsh-desktop (dsh CLI) <<<
+```
+
+- 块内的 `case` 守卫保证**重复 source 幂等**（rc 文件每个新终端都会 source 一次，naive 的 `PATH=dir:$PATH` 会让 PATH 无限增长）。
+- **不做 `/etc/paths.d`**（要 root 权限）；**不做 `launchctl setenv`**（只影响 GUI 启动的进程，且不持久）；**不支持 fish**。
+
+**Linux：rc + 符号链接兜底**
+
+- 标记块只追加到**已存在的** `~/.profile` / `~/.bashrc` / `~/.zshrc`（Linux 上不凭空造启动文件）。
+- 另外在 `~/.local/bin` 建一个指向 shim 的**符号链接**（`~/.local/bin` 通常已在 PATH 里，能覆盖"不读 rc 的登录方式"）。已有**别人的** `dsh` → **绝不覆盖**，报 conflict；已有**我们自己的**悬空链接（shim 目录被手工删了）→ 删掉重建，指向当前 shim。
+
+**POSIX 写入细节**
+
+- 首次改动某个文件前，把原文件备份到 `<userData>/cli-path-backup/<文件名>`（**只备一次**，后续修改不再覆盖原始备份）。
+- rc 文件是符号链接时（dotfile 管理器常见）**写到真实文件**（否则要么写失败，要么被管理器覆盖回去）。
+- 写入 = 同目录临时文件 + rename（原子）+ 保留原 mode。
+- 单个文件失败**不连累**其它文件（逐个 try/catch，错误只进日志）。
+- `<userData>/cli-path-state.json` 记录**我们创建过**哪些文件（关闭时据此删掉"只剩我们标记块"的文件）。
+- **只有完整的标记块才算我们的块**：`RC_BEGIN` 到文件末尾没有 `RC_END`（误粘贴 / 写了一半 / 脚本中途死了）时，**整个文件原样保留并跳过**——旧实现会把那行之后的用户内容整段删掉。写（`applyRcBlock`）与剥离（`stripRcBlock`）两条路径都遵守这条。`removeRcFiles` 现在**只清掉已了结文件的 created 记录**，失败的文件保留在 state 里，便于下次重试。
+
+**门禁（gate）：三档，但 `dev` 档连 shim 都不写**
+
+- `DSH_DESKTOP_CLI_PATH=0` → **env-off**（关闭 PATH / rc 写入；**shim 仍会生成**）；`DSH_DESKTOP_CLI_PATH=1` → 强制开启（打包版 e2e 用，同时绕过 isolated 与 dev 两道门禁）。
+- 设了 `DSH_DESKTOP_USER_DATA` 且 `DSH_DESKTOP_E2E_CLI_PATH !== "1"` → **isolated**（隔离 userData 的运行不得碰真实用户环境）。
+- `!app.isPackaged` 且 `DSH_DESKTOP_CLI_PATH !== "1"` → **dev**（`npm start` 不得改开发者自己的 PATH）。
+- **env-off / isolated 两档仍然写 shim**（只是不碰 PATH / rc）；**dev 档连 shim 都不写**：dev 与打包版**共用同一个 `<userData>`**（实测 `electron .` 的 userData = `%APPDATA%\DeepSeek Harness Desktop`，Electron 两者都由 `productName` 推出），那里的 shim 属于**已安装的应用**，而 dev 跑的 PATH 条目并不允许被它碰。用 dev 路径（`build/node`、本检出）覆盖那个 shim，等于把用户的 `dsh` 悄悄指到一份明天可能就不见的检出上——所以 dev 档**什么都不碰**。
+- **移除同样受门禁约束，而且拦截时什么都不动**：一个隔离 e2e 运行或一次 `npm start` 若设置里 `cliOnPath=false`，不该把打包版加的条目 / 真实用户的 rc 撤掉；**也不该删 shim**——dev 与打包版共用 userData，删了 shim 会让 PATH 里留下一条指向空目录的**悬空条目**（第一版就是这么坏的：门禁拦下了移除，却照样删了 shim）。所以拦截时：PATH 不改、rc 不改、**shim 不删**、备份 / state 不删。
+- **e2e 红线**：e2e / repro 脚本必须继续带 `DSH_DESKTOP_USER_DATA` 隔离（开关默认开，不隔离就会去改真实用户环境）；**专门测 PATH 的 e2e** 才显式设 `DSH_DESKTOP_E2E_CLI_PATH=1` + `DSH_DESKTOP_CLI_PATH=1`，并且**必须备份 / 还原**真实用户 PATH。
+
+**对 DSH 自身的影响**
+
+- `childEnv()` 在 `cliOnPath` 为真时把 shim 目录**前置**进核心子进程的 PATH（Windows 先大小写不敏感地找 `Path` 键，**不新建重复键**——一个环境块里两个 PATH 键，子进程看到哪个是不确定的）→ DSH 里的 agent / MCP 子进程立刻能用 `dsh`。
+- **内置 node / pnpm 仍然不进 PATH**（§1b 红线不变）。
+- 核心保持 100% 原始、不打补丁；`dsh plugin` 仍依赖用户自己的 pnpm。
+
+**设置页**
+
+- 开关在「设置 → 桌面版」分区，存 `update-settings.json` 的 `cliOnPath`，**默认开**（`!== false`）。
+- 状态行优先级：**error → shadowed → applied → pending**；被门禁跳过（isolated / dev / env-off）时按 pending（"尚未写入 PATH"）显示。IPC `dsh:setCliOnPath` 会**等待**写入完成再回状态，失败通过 `cliPathError` / `writeError` 报给页面（不弹原生对话框）。
+
+**关闭 = 完整回滚**
+
+- Windows：从 `HKCU\Environment` 的 `Path` 里移除条目，**按原注册表类型写回**，然后广播环境变更。
+- Windows：**读不到 PATH 时不删**（读不到 → 无法定位条目 → 保持原样，让用户重试）。
+- POSIX：从 rc 文件里**剥离标记块**（块外内容逐字节保留）；**我们创建**且剥完只剩空白的文件直接删掉（不留空 ~/.zshrc）；删掉 `~/.local/bin/dsh` 符号链接（**只删指向我们 shim 的那个**）。
+- POSIX：遇到**未闭合**的标记块的文件**跳过不删**（报 `unterminated-block`），并保留它在 state 里的记录以便重试。
+- **只有全部成功**才删 shim 文件（`dsh` / `dsh.cmd`，目录空则删目录）以及 `<userData>/cli-path-backup.json` / `cli-path-state.json` / `cli-path-backup/`；任一步失败就**全部保留**——PATH 条目或 rc 标记块还在时删掉 shim 会留下悬空条目，而备份是用户 PATH / rc 原貌的唯一记录。
+- **被门禁拦下的移除是空操作**（见上）：PATH / rc / shim / 备份全部保持原样。
+
+**备份与还原（用户自己动手时）**
+
+- **手动工具**：`node scripts/apply-cli-path.js` 可以在**不启动桌面端**的情况下发布 / 撤销 CLI（复用同一份 `cli-path.js` 逻辑，不碰系统级 PATH，也不用 `setx` / `[Environment]::SetEnvironmentVariable`）——桌面端本身起不来、或发布半坏时用它兜底。
+- Windows：`<userData>\cli-path-backup.json` 里是 `{ type, value, savedAt, dir }`，`value` 是**未展开**的原值——用 `reg.exe add "HKCU\Environment" /v Path /t <type> /d <value> /f` 写回即可（保持原类型，别用 `setx`）。
+- POSIX：`<userData>/cli-path-backup/` 下是各 rc 文件的原始副本，`cp <userData>/cli-path-backup/.zshrc ~/.zshrc` 即可回滚。
+
+**验证矩阵（如实记录）**
+
+| 平台 | 状态 |
+|---|---|
+| Windows | 真机已验证（`npm run test:e2e:cli-path`，即 `scripts/e2e-cli-path.js`）——覆盖 **写入 / 关闭回滚 / 幂等 / 三档门禁** 四条链路 |
+| Linux | 只在 **WSL 里用临时 HOME** 验证过（rc 标记块 + `~/.local/bin` 符号链接） |
+| macOS | **未在真机验证**——只有纯函数层面的单元测试覆盖（`scripts/test-cli-path.js`） |
+
+**卸载清理（仅 Windows NSIS 安装版）**
+
+卸载桌面端时，PATH 里那条 shim 条目、`<userData>/bin` 下的启动器、以及备份 / state 文件会被**自动清掉**。
+
+- **范围**：**只有 Windows NSIS 安装版**（`npm run dist:win`）带卸载器钩子。**portable 目标、macOS、Linux 没有卸载器**，行为不变——那三处卸载后 `<userData>/bin` 与 PATH / rc 里的痕迹仍在，要按下面的「手动清理」处理。
+- **机制**：`build/installer.nsh` 定义 NSIS 宏 `customUnInstall`，electron-builder 把它插在**卸载 section 的最末尾**——那时 `$INSTDIR` 已被删，带 `--delete-app-data` 时 `%APPDATA%\<productName>` 也已被删。所以清理由一个**自包含的 PowerShell 脚本** `build/dsh-cli-path-uninstall.ps1` 完成（它不依赖安装目录里的任何东西）；宏用 `File /oname=$PLUGINSDIR\dsh-cli-path-uninstall.ps1 "${BUILD_RESOURCES_DIR}\dsh-cli-path-uninstall.ps1"` 把它解到卸载器临时目录，再用 `nsExec::ExecToLog` 调 `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File …`。
+- **升级绝不动**：卸载器带 `--updated`（安装器覆盖旧版本时 electron-builder 就是这样调旧卸载器的）或 `${isUpdated}` 为真时，钩子**只打印一行、什么都不改**——否则每次升级都会把用户的 `dsh` 撤掉，直到新版首次启动才恢复。
+- **脚本按顺序做的事（顺序本身是红线）**：
+  1. 以下情况**什么都不改**、exit 1：应用进程（进程名 = productName）还在跑；`%APPDATA%` 不是绝对路径；shim 目录算出来不在 `%APPDATA%` 之下。
+  2. 只读打开 `HKCU\Environment`，用 `DoNotExpandEnvironmentNames` 读 `Path` 的**原始未展开值**并读它的注册表类型。
+  3. 值不存在 → PATH 无需改（clean）。**读不到、或类型不是 REG_SZ / REG_EXPAND_SZ → 什么都不改、exit 1**（宁可不动也不毁用户 PATH）。
+  4. 删掉所有等于 `<userData>\bin` 的条目（大小写不敏感、`/` 与 `\` 等价、尾部分隔符忽略——与 `cli-path.js` 同一套规则；有删除时才顺带丢掉空段），用 `RegistryKey.SetValue(name, value, kind)` **按原类型**写回。**禁用 `setx`**（1024 截断 / 丢类型）、**禁用 `[Environment]::SetEnvironmentVariable`**（写入时展开 `%VAR%`）、**绝不碰 HKLM**。
+  5. 写完**回读**，要求类型与原始值逐字节一致；不一致就把原值写回并 exit 1。
+  6. 广播 `WM_SETTINGCHANGE("Environment")`（失败不致命）。
+  7. **只有到这里（PATH 条目确实没了）**才删 `<userData>\bin\dsh`、`<userData>\bin\dsh.cmd`（目录空了才删目录）以及 `<userData>\cli-path-backup.json`、`cli-path-state.json`、`cli-path-backup\`。
+  8. exit 0 = clean；exit 1 = 什么都没改（原因写到卸载器详情日志）。
+- **"clean" 的定义 = PATH 条目可证明已消失**（读成功 + 写成功 + 回读逐字节一致）；**只有 clean 才删 shim / 备份 / state**（否则 PATH 里会剩一条指向空目录的悬空条目）。
+- **钩子不删 `<userData>\dsh`**（托管核心）等用户数据——那仍由卸载器的 `--delete-app-data` 决定。
+- **脚本参数**：`param()` 里烤进去的默认值（`-ShimRel` = `<productName>\bin`、`-AppProcess` = `<productName>`）必须与 `package.json` 的 `productName` 一致（它决定 `<userData>`）；**安装器从不传这三个参数**（`-ShimRel` / `-AppProcess` / `-HiveSubKey` 只给真机 e2e 把同一个脚本指向沙箱用）。
+- **脚本必须纯 ASCII**（它被嵌进卸载器，makensis 用 `-WX` 编译、警告即错误），且不得出现 HKLM / LocalMachine / setx / SetEnvironmentVariable；守卫 `scripts/test-uninstall-hook.js`（已并入 `npm test`）。
+- **验证状态（2026-12-24）**：`npm run test:e2e:uninstall-cli-path`（`scripts/e2e-uninstall-cli-path.js`）在 Windows 真机通过 **63 条断言**——用 electron-builder 缓存里的 makensis 把**同一份 `build/installer.nsh`** 编成最小安装器**真装真卸**（写入 / 幂等 / 升级跳过 / 应用数据已删），再直接跑脚本验全部拒绝分支与 REG_SZ 类型保留。钩子用 e2e 专用编译期 define `DSH_CLI_PATH_UNINSTALL_ARGS` 指向沙箱（**不碰真实 `<userData>`**），但 **R1/R3/R4 会临时改真实 `HKCU\Environment\Path`**——脚本先备份原值（类型 + 未展开值），跑完逐字节还原并断言，系统级 PATH 全程只读比对。`npx electron-builder --win nsis` 在 `-WX` 下两遍 makensis 均通过，构建出的**真实卸载器 exe 内嵌脚本与 `build/dsh-cli-path-uninstall.ps1` SHA-256 一致**。**未做**：没有在本机跑真实安装包的卸载（会覆盖已装应用）。
+
+**已知限制（卸载清理）**
+
+- **组策略把 PowerShell 锁死时脚本跑不起来**：MachinePolicy / UserPolicy 级 `AllSigned` / `Restricted` 会阻止脚本执行 → PATH 条目与 `<userData>\bin` 留下（退化成"没有钩子"的旧行为，是安全失败）。
+- **卸载由另一个管理员账户执行时**，动的是那个账户的 HKCU / `%APPDATA%`，原用户的条目会留下。
+- **卸载器不知道 `DSH_DESKTOP_USER_DATA` 覆盖过的 userData**，那种条目不会清。
+- 脚本用 `Get-Process` 判断应用是否还在跑；`%APPDATA%` 取的是**卸载进程**的环境变量。
+
+**未做的事 / 已知残留**
+
+- **portable / macOS / Linux 没有卸载器**，卸载后 `<userData>/bin`（shim）、PATH 条目或 rc 标记块会留下。手动清理：① 卸载前先在设置页关掉开关（壳会按原类型写回并广播）；或 ② 手工删除——Windows：注册表里删掉那一项 + 删 `%APPDATA%\DeepSeek Harness Desktop\bin`；macOS / Linux：删 rc 里的标记块 + 删 `~/.local/bin/dsh` 链接 + 删 `<userData>/bin`。
+- 不做 `/etc/paths.d`、不做 `launchctl setenv`、不支持 fish。
+- 不改核心、不给核心打补丁。
+
+**使用注意**
+
+- 已经开着的终端不会变：Windows 要**新开终端**；macOS / Linux 要 `source ~/.zshrc`（或新开终端）。
+- 桌面核心在跑时，终端里执行 `dsh web` 会**再起一个 Web 服务**，可能与桌面端抢端口——自己加 `--port` 换个端口。
+- `dsh plugin --profile desktop …` 之前要**完全退出桌面端**（核心对 desktop profile 的报错原文："Open DeepSeek Harness Desktop once to initialize its profile, then fully quit it before running dsh plugin --profile desktop."）。
 
 ## §9. 更新安全（先停 DSH 再装，防崩溃）
 

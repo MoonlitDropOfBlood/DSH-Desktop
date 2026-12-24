@@ -135,6 +135,14 @@ window.__ModuleLoader__.load({
 				"desktop.inheritTerminalProfile.enabled": "已开启：将继承终端 Profile（需重启 DSH 生效）",
 				"desktop.inheritTerminalProfile.disabled": "已关闭：不再继承终端 Profile（需重启 DSH 生效）",
 				"desktop.inheritTerminalProfile.hint": "继承终端 Profile：自动加载终端里的环境变量（PATH 等）传给 DSH，MCP 服务等外部进程能正常找到可执行文件；macOS 从 Finder 启动时没有终端环境变量，建议保持开启（改动需重启 DSH 生效）。",
+				"desktop.cliOnPath": "把 dsh 命令加入 PATH",
+				"desktop.cliOnPath.hint": "把桌面端的 dsh 启动器放到 PATH 最前面，新开的终端里可以直接运行 dsh（与桌面端同一份核心、同一个 Node）。关闭后立即移除。",
+				"desktop.cliOnPath.applied": "已生效：{dir}（新开终端即可使用 dsh）",
+				"desktop.cliOnPath.pending": "尚未写入 PATH",
+				"desktop.cliOnPath.error": "写入 PATH 失败：{error}",
+				"desktop.cliOnPath.shadowed": "注意：{path} 在 PATH 中仍排在前面，会优先于桌面端",
+				"desktop.cliOnPath.enabled": "已开启：dsh 命令已加入 PATH（新开终端生效）",
+				"desktop.cliOnPath.disabled": "已关闭：已从 PATH 移除 dsh 命令",
 				"desktop.bundleMarket": "插件市场",
 				"desktop.bundleMarket.enabled": "已开启：下次启动 DSH 时挂载内置插件市场",
 				"desktop.bundleMarket.disabled": "已关闭：下次启动 DSH 起不再挂载内置插件市场",
@@ -233,6 +241,14 @@ window.__ModuleLoader__.load({
 				"desktop.inheritTerminalProfile.enabled": "Enabled: terminal profile is inherited (requires a DSH restart)",
 				"desktop.inheritTerminalProfile.disabled": "Disabled: terminal profile is no longer inherited (requires a DSH restart)",
 				"desktop.inheritTerminalProfile.hint": "Inherit terminal profile: pulls PATH and friends from the user's login shell so MCP servers and other child processes can find their executables. macOS launches from Finder without one — keeping this on is recommended. Takes effect after a DSH restart.",
+				"desktop.cliOnPath": "Add the dsh command to PATH",
+				"desktop.cliOnPath.hint": "Puts the desktop's dsh launcher at the front of PATH so new terminals can run dsh (same core and Node as the desktop app). Turning it off removes it.",
+				"desktop.cliOnPath.applied": "Active: {dir} (open a new terminal to use dsh)",
+				"desktop.cliOnPath.pending": "Not written to PATH yet",
+				"desktop.cliOnPath.error": "Could not update PATH: {error}",
+				"desktop.cliOnPath.shadowed": "Note: {path} still comes first in PATH and wins over the desktop launcher",
+				"desktop.cliOnPath.enabled": "Enabled: dsh was added to PATH (open a new terminal)",
+				"desktop.cliOnPath.disabled": "Disabled: dsh was removed from PATH",
 				"desktop.bundleMarket": "Plugin marketplace",
 				"desktop.bundleMarket.enabled": "Enabled: built-in marketplace mounts on the next DSH start",
 				"desktop.bundleMarket.disabled": "Disabled: built-in marketplace is no longer mounted",
@@ -1201,6 +1217,17 @@ window.__ModuleLoader__.load({
 			const preventSleep = state ? !!state.preventSleep : false;
 			const taskNotify = state ? !!state.taskNotify : false;
 			const inheritTerminalProfile = state ? state.inheritTerminalProfile !== false : true;
+			// CLI-on-PATH feature (main-process side owns the PATH write):
+			// every field is OPTIONAL — an older shell / a first render before
+			// `getUpdateState` answered simply has no `cli*` keys at all. Never
+			// render `undefined`: fall back to "on but not written yet".
+			const cliOnPath = state ? state.cliOnPath !== false : true;
+			const cliShimDir = state && typeof state.cliShimDir === "string" ? state.cliShimDir : "";
+			const cliPathApplied = state ? !!state.cliPathApplied : false;
+			const cliPathError = state && typeof state.cliPathError === "string" && state.cliPathError
+				? state.cliPathError : null;
+			const cliPathShadowed = state && typeof state.cliPathShadowed === "string" && state.cliPathShadowed
+				? state.cliPathShadowed : null;
 			const allowFloatWindows = state ? state.allowFloatWindows !== false : true;
 			const bundleMarket = state ? state.bundleMarket !== false : true;
 			const powerSaveMode = power.mode;
@@ -1268,6 +1295,35 @@ window.__ModuleLoader__.load({
 				bridge().setInheritTerminalProfile(!inheritTerminalProfile);
 				setToast({ text: tClient(!inheritTerminalProfile ? "desktop.inheritTerminalProfile.enabled" : "desktop.inheritTerminalProfile.disabled", locale) });
 			};
+			// CLI-on-PATH toggle. `setCliOnPath` is a NEW bridge method: an
+			// older shell (or a bare DSH page) does not expose it — probe with
+			// hasBridge() and stay silent instead of throwing. The toast text
+			// reflects the state we just switched TO (same convention as
+			// toggleTerminalProfile) — but ONLY once the main process has
+			// confirmed the write. An optimistic toast would claim
+			// "已开启" even when the PATH write failed, so the toast waits
+			// for the verdict: the bridge resolves with the NEW state (the
+			// shape of `withWriteError(pushUpdateState(), write)`), whose
+			// `cliPathError` / `writeError` carries the failure.
+			const toggleCliOnPath = () => {
+				if (!hasBridge("setCliOnPath")) return;
+				const next = !cliOnPath;
+				Promise.resolve()
+					.then(() => bridge().setCliOnPath(next))
+					.then((res) => {
+						const err = (res && typeof res.cliPathError === "string" && res.cliPathError)
+							? res.cliPathError
+							: (res && typeof res.writeError === "string" && res.writeError ? res.writeError : "");
+						if (err) {
+							setToast({ text: tClient("desktop.cliOnPath.error", locale, { error: err }) });
+							return;
+						}
+						setToast({ text: tClient(next ? "desktop.cliOnPath.enabled" : "desktop.cliOnPath.disabled", locale) });
+					})
+					.catch((err) => {
+						setToast({ text: tClient("desktop.cliOnPath.error", locale, { error: String((err && err.message) || err) }) });
+					});
+			};
 			const toggleMarket = () => {
 				bridge().setBundleMarket(!bundleMarket);
 				setToast({ text: tClient(!bundleMarket ? "desktop.bundleMarket.enabled" : "desktop.bundleMarket.disabled", locale) });
@@ -1288,6 +1344,21 @@ window.__ModuleLoader__.load({
 					? tClient("power.lowpower.label", locale, { level: String(planState.level) })
 					: tClient("power.lowpower.short", locale))
 				: tClient("power.normal.label", locale);
+
+			// CLI-on-PATH status: exactly ONE line is rendered, chosen by
+			// priority: error → shadowed → applied → pending. The main
+			// process's `cliPathSkipped` (a gated skip reason) means "not
+			// written yet", so the pending line covers it. The "applied"
+			// branch additionally requires a non-empty shim dir — without
+			// a dir the line would read "已生效：（…）", so it falls back
+			// to "pending" instead of claiming a path we cannot name.
+			const cliStatus = cliPathError
+				? { key: "desktop.cliOnPath.error", vars: { error: cliPathError } }
+				: cliPathShadowed
+					? { key: "desktop.cliOnPath.shadowed", vars: { path: cliPathShadowed } }
+					: cliPathApplied && cliShimDir
+						? { key: "desktop.cliOnPath.applied", vars: { dir: cliShimDir } }
+						: { key: "desktop.cliOnPath.pending", vars: null };
 
 			return React.createElement(
 				"div",
@@ -1331,6 +1402,15 @@ window.__ModuleLoader__.load({
 				ToggleRow({ label: tClient("desktop.inheritTerminalProfile", locale), checked: inheritTerminalProfile, onToggle: toggleTerminalProfile, statusLabel: tClient(inheritTerminalProfile ? "desktop.toggle.on" : "desktop.toggle.off", locale) }),
 				React.createElement("div", { className: "dsh-desktop-row dsh-desktop-hint" },
 					tClient("desktop.inheritTerminalProfile.hint", locale)),
+			// CLI-on-PATH: put the desktop's `dsh` launcher in the user's
+			// PATH so a fresh terminal can run `dsh`. The PATH write itself
+			// happens in the main process; this page only toggles it and
+			// reports the outcome (see `cliStatus`).
+			ToggleRow({ label: tClient("desktop.cliOnPath", locale), checked: cliOnPath, onToggle: toggleCliOnPath, statusLabel: tClient(cliOnPath ? "desktop.toggle.on" : "desktop.toggle.off", locale) }),
+				React.createElement("div", { className: "dsh-desktop-row dsh-desktop-hint" },
+					tClient("desktop.cliOnPath.hint", locale)),
+				React.createElement("div", { className: "dsh-desktop-row dsh-desktop-hint" },
+					tClient(cliStatus.key, locale, cliStatus.vars)),
 				ToggleRow({ label: tClient("desktop.bundleMarket", locale), checked: bundleMarket, onToggle: toggleMarket, statusLabel: tClient(bundleMarket ? "desktop.toggle.on" : "desktop.toggle.off", locale) }),
 				React.createElement("div", { className: "dsh-desktop-row dsh-desktop-hint" },
 					tClient("desktop.bundleMarket.hint", locale)),
